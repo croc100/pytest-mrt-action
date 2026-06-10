@@ -1,0 +1,108 @@
+name: pytest-mrt migration safety check
+description: Run mrt check on your migration files and post results as a job summary.
+
+inputs:
+  migrations-dir:
+    description: Path to the migrations directory (e.g. alembic/versions/ or myapp/migrations/)
+    required: true
+  version:
+    description: pytest-mrt version to install (default: latest)
+    required: false
+    default: ""
+  strict:
+    description: Treat warnings as errors (pass "true" to enable)
+    required: false
+    default: "false"
+  min-revision:
+    description: Skip revisions at or older than this floor (Alembic revision ID or app_label.migration_name)
+    required: false
+    default: ""
+  since:
+    description: Only check revisions newer than this revision (for incremental CI scans)
+    required: false
+    default: ""
+  fail-on-warnings:
+    description: Alias for strict — fail if any warnings are found
+    required: false
+    default: "false"
+
+outputs:
+  errors:
+    description: Number of error-severity findings
+    value: ${{ steps.run.outputs.errors }}
+  warnings:
+    description: Number of warning-severity findings
+    value: ${{ steps.run.outputs.warnings }}
+  passed:
+    description: "true" if no errors (and no warnings when strict is enabled)
+    value: ${{ steps.run.outputs.passed }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install pytest-mrt
+      shell: bash
+      run: |
+        if [ -n "${{ inputs.version }}" ]; then
+          pip install "pytest-mrt==${{ inputs.version }}" --quiet
+        else
+          pip install pytest-mrt --quiet
+        fi
+
+    - name: Run mrt check
+      id: run
+      shell: bash
+      run: |
+        ARGS="${{ inputs.migrations-dir }} --format json"
+
+        if [ "${{ inputs.strict }}" = "true" ] || [ "${{ inputs.fail-on-warnings }}" = "true" ]; then
+          ARGS="$ARGS --strict"
+        fi
+
+        if [ -n "${{ inputs.min-revision }}" ]; then
+          ARGS="$ARGS --min-revision ${{ inputs.min-revision }}"
+        fi
+
+        if [ -n "${{ inputs.since }}" ]; then
+          ARGS="$ARGS --since ${{ inputs.since }}"
+        fi
+
+        set +e
+        OUTPUT=$(mrt check $ARGS 2>&1)
+        EXIT_CODE=$?
+        set -e
+
+        echo "$OUTPUT"
+
+        # Parse JSON output
+        ERRORS=$(echo "$OUTPUT" | python3 -c "
+        import sys, json
+        try:
+            data = json.loads(sys.stdin.read())
+            print(data.get('summary', {}).get('errors', 0))
+        except Exception:
+            print(0)
+        ")
+
+        WARNINGS=$(echo "$OUTPUT" | python3 -c "
+        import sys, json
+        try:
+            data = json.loads(sys.stdin.read())
+            print(data.get('summary', {}).get('warnings', 0))
+        except Exception:
+            print(0)
+        ")
+
+        echo "errors=$ERRORS" >> $GITHUB_OUTPUT
+        echo "warnings=$WARNINGS" >> $GITHUB_OUTPUT
+
+        if [ "$EXIT_CODE" -eq 0 ]; then
+          echo "passed=true" >> $GITHUB_OUTPUT
+        else
+          echo "passed=false" >> $GITHUB_OUTPUT
+        fi
+
+        # Write job summary
+        python3 "${{ github.action_path }}/summarize.py" "$OUTPUT" >> $GITHUB_STEP_SUMMARY || true
+
+        exit $EXIT_CODE
